@@ -3,7 +3,11 @@ package beaches
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -93,6 +97,118 @@ func TestBeachServiceGetsByIDContainsWaterQuality(t *testing.T) {
 	expectation := `"waterquality":[{"temperature":10.8,"dateObserved":"2021-05-18T19:23:09Z"}]`
 
 	is.True(strings.Contains(string(bJson), expectation))
+}
+
+func TestBeachRefreshWithMixedGeometry(t *testing.T) {
+	is, broker := testSetup(t, http.StatusOK, `[
+		{"id":"point","location":{"type":"Point","coordinates":[0,0]}},
+		{"id":"polygon","location":{"type":"Polygon","coordinates":[[[16,61],[18,61],[18,63],[16,63],[16,61]]]}},
+		{"id":"multipolygon","location":{"type":"MultiPolygon","coordinates":[[[[18,63],[20,63],[20,65],[18,65],[18,63]]]]}},
+		{"id":"null","location":null},
+		{"id":"missing"},
+		{"id":"empty","location":{"type":"Point","coordinates":[]}},
+		{"id":"empty-ring","location":{"type":"MultiPolygon","coordinates":[[]]}},
+		{"id":"short-position","location":{"type":"Polygon","coordinates":[[[1,2],[3],[4,5],[1,2]]]}},
+		{"id":"wrong-type","location":{"type":"LineString","coordinates":[1,2]}}
+	]`)
+
+	ctx := t.Context()
+	water := mockWaterService(is)
+	service := NewBeachService(ctx, broker.URL(), "default", 1000, water).(*beachSvc)
+
+	count, err := service.refresh(ctx)
+	is.NoErr(err)
+	is.Equal(count, 3)
+	is.Equal(len(service.beachByID), 3)
+
+	var points []waterquality.Point
+	for _, call := range water.GetAllNearPointWithinTimespanCalls() {
+		points = append(points, call.Pt)
+	}
+	is.Equal(points, []waterquality.Point{
+		waterquality.NewPoint(0, 0),
+		waterquality.NewPoint(62, 17),
+		waterquality.NewPoint(64, 19),
+	})
+}
+
+func TestBeachRefreshPublishesOnlyCompleteSnapshots(t *testing.T) {
+	is := is.New(t)
+	const oldBeach = `{"id":"old","location":{"type":"Point","coordinates":[17,62]}}`
+	const newBeach = `{"id":"new","location":{"type":"Point","coordinates":[18,62]}}`
+	var requests atomic.Int32
+	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/ld+json")
+		switch requests.Add(1) {
+		case 1:
+			_, _ = w.Write([]byte("[" + oldBeach + "]"))
+		case 2:
+			_, _ = w.Write([]byte("[" + strings.Repeat(newBeach+",", 49) + newBeach + "]"))
+		case 3:
+			w.WriteHeader(http.StatusBadGateway)
+		default:
+			_, _ = w.Write([]byte("[" + newBeach + "]"))
+		}
+	}))
+	defer broker.Close()
+
+	ctx := t.Context()
+	service := NewBeachService(ctx, broker.URL, "default", 1000, mockWaterService(is))
+	service.Start(ctx)
+	defer service.Shutdown(ctx)
+
+	_, err := service.Refresh(ctx)
+	is.True(err != nil)
+	is.Equal(service.GetAll(ctx)[0].ID, "old")
+	_, err = service.GetByID(ctx, "new")
+	is.True(errors.Is(err, ErrNoSuchBeach))
+
+	_, err = service.Refresh(ctx)
+	is.NoErr(err)
+	is.Equal(service.GetAll(ctx)[0].ID, "new")
+	_, err = service.GetByID(ctx, "old")
+	is.True(errors.Is(err, ErrNoSuchBeach))
+}
+
+func TestCanceledBeachRefreshLetsQueuedWorkFinish(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	refreshCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	service := NewBeachService(ctx, "", "default", 1000, nil).(*beachSvc)
+	result := make(chan error, 1)
+	go func() {
+		_, err := service.Refresh(refreshCtx)
+		result <- err
+	}()
+
+	var refresh func()
+	select {
+	case refresh = <-service.queue:
+	case <-ctx.Done():
+		t.Fatal("refresh did not reach the queue")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("refresh error = %v, want context cancellation", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("canceled refresh did not return")
+	}
+
+	finished := make(chan struct{})
+	go func() {
+		refresh()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-ctx.Done():
+		t.Fatal("queued refresh blocked after the caller canceled")
+	}
 }
 
 var Expects = testutils.Expects

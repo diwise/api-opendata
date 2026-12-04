@@ -66,6 +66,40 @@ func TestGetAllNearPointWithinTimespan(t *testing.T) {
 	is.Equal(string(wqoJson), expectation)
 }
 
+func TestNearbyWaterQualitySkipsInvalidObservations(t *testing.T) {
+	is := is.New(t)
+	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/ld+json")
+		if strings.Contains(r.URL.Path, "/temporal/") {
+			_, _ = w.Write([]byte(`{"temperature":[
+				{"value":100,"observedAt":"invalid"},
+				{"value":18.4,"observedAt":"2021-05-18T19:23:09Z"}
+			]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`[
+			{"id":"missing-location","dateObserved":{"@value":"2021-05-18T19:23:09Z"}},
+			{"id":"short-location","location":{"type":"Point","coordinates":[17]}},
+			{"id":"invalid-date","location":{"type":"Point","coordinates":[17,62]},"dateObserved":{"@value":"invalid"}}
+		]`))
+	}))
+	defer broker.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	service := NewWaterQualityService(ctx, broker.URL, "default")
+	service.Start(ctx)
+
+	from := time.Date(2021, 5, 18, 0, 0, 0, 0, time.UTC)
+	matches, err := service.GetAllNearPointWithinTimespan(ctx, NewPoint(62, 17), 500, from, from.AddDate(0, 0, 1))
+	is.NoErr(err)
+	defer service.Shutdown(ctx)
+
+	is.Equal(len(matches), 1)
+	is.Equal(matches[0].ID, "invalid-date")
+	is.Equal(matches[0].Temperature, 18.4)
+}
+
 func TestGetAllNearPointReturnsEmptyListIfNoPointsAreWithinRange(t *testing.T) {
 	is, ms := testSetup(t, http.StatusOK, waterQualityJSON)
 	ctx := context.Background()

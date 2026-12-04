@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httputil"
@@ -126,21 +127,18 @@ func (svc *wqsvc) GetAll(ctx context.Context) []domain.WaterQuality {
 	result := make(chan []domain.WaterQuality)
 
 	svc.queue <- func() {
-		l := []domain.WaterQuality{}
-
-		for _, i := range svc.waterQualityByID {
-			l = append(l, i.Latest)
+		observations := make([]domain.WaterQuality, 0, len(svc.waterQualityByID))
+		for _, id := range slices.Sorted(maps.Keys(svc.waterQualityByID)) {
+			observations = append(observations, svc.waterQualityByID[id].Latest)
 		}
-
-		result <- l
+		result <- observations
 	}
 
 	return <-result
 }
 
 func (svc *wqsvc) GetAllNearPointWithinTimespan(ctx context.Context, pt Point, maxDistance int, from, to time.Time) ([]domain.WaterQuality, error) {
-	result := make(chan []domain.WaterQuality)
-	failure := make(chan error)
+	result := make(chan []domain.WaterQuality, 1)
 
 	log := logging.GetFromContext(ctx)
 
@@ -160,57 +158,60 @@ func (svc *wqsvc) GetAllNearPointWithinTimespan(ctx context.Context, pt Point, m
 		return true
 	}
 
-	svc.queue <- func() {
+	select {
+	case svc.queue <- func() {
 		waterQualitiesWithinDistance := make([]domain.WaterQuality, 0, len(svc.waterQualityByID))
 
 		for _, storedWQ := range svc.waterQualityByID {
+			if storedWQ.Location == nil || len(storedWQ.Location.Coordinates) < 2 {
+				continue
+			}
 			wqPoint := NewPoint(storedWQ.Location.Coordinates[1], storedWQ.Location.Coordinates[0])
 			distanceBetweenPoints := distance(wqPoint, pt)
-
-			storedDate, err := time.ParseInLocation(time.RFC3339, storedWQ.Latest.DateObserved, time.UTC)
-			if err != nil {
-				failure <- fmt.Errorf("failed to parse time from stored water quality observed: %s", err.Error())
-				return
+			log.Debug("get all near point", "distance", distanceBetweenPoints, "maxdistance", maxDistance, "id", storedWQ.ID)
+			if distanceBetweenPoints >= maxDistance {
+				continue
 			}
 
-			log.Debug("get all near point", "distance", distanceBetweenPoints, "maxdistance", maxDistance, "id", storedWQ.ID)
+			storedDate, err := time.Parse(time.RFC3339, storedWQ.Latest.DateObserved)
+			if err == nil && between(storedDate, from, to) {
+				waterQualitiesWithinDistance = append(waterQualitiesWithinDistance, storedWQ.Latest)
+				continue
+			}
 
-			if distanceBetweenPoints < maxDistance {
-				// check if latest observation is within time range
-				if between(storedDate, from, to) {
-					waterQualitiesWithinDistance = append(waterQualitiesWithinDistance, storedWQ.Latest)
+			if storedWQ.History == nil {
+				continue
+			}
+
+			// Use the first valid historical observation within the time range.
+			for _, temp := range *storedWQ.History {
+				tempDate, err := time.Parse(time.RFC3339, temp.ObservedAt)
+				if err != nil || !between(tempDate, from, to) {
 					continue
 				}
-
-				log.Debug("compare dates", "lastest", storedDate, "from", from, "to", to)
-
-				// check historical observations if latest is not within time range. Stop at first match.
-				for _, temp := range *storedWQ.History {
-					tempDate, err := time.ParseInLocation(time.RFC3339, temp.ObservedAt, time.UTC)
-					if err != nil {
-						failure <- fmt.Errorf("failed to parse time from stored water quality history: %s", err.Error())
-						return
-					}
-
-					if between(tempDate, from, to) {
-						waterQualitiesWithinDistance = append(waterQualitiesWithinDistance, domain.WaterQuality{
-							ID:           storedWQ.ID,
-							Temperature:  temp.Value,
-							DateObserved: temp.ObservedAt,
-							Source:       storedWQ.Latest.Source,
-							Location:     storedWQ.Location,
-						})
-						break
-					}
-				}
+				waterQualitiesWithinDistance = append(waterQualitiesWithinDistance, domain.WaterQuality{
+					ID:           storedWQ.ID,
+					Temperature:  temp.Value,
+					DateObserved: temp.ObservedAt,
+					Source:       storedWQ.Latest.Source,
+					Location:     storedWQ.Location,
+				})
+				break
 			}
-
 		}
 
 		result <- waterQualitiesWithinDistance
+	}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 
-	return <-result, nil
+	select {
+	case matches := <-result:
+		return matches, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (svc *wqsvc) GetByID(ctx context.Context, id string, from, to time.Time) (*domain.WaterQualityTemporal, error) {
@@ -396,7 +397,7 @@ func (svc *wqsvc) refresh(ctx context.Context) (count int, err error) {
 			latest.Source = w.Source
 		}
 
-		if w.Location != nil {
+		if w.Location != nil && len(w.Location.Coordinates) >= 2 {
 			wq.Location = domain.NewPoint(w.Location.Coordinates[1], w.Location.Coordinates[0])
 			latest.Location = wq.Location
 		}
