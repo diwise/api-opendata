@@ -2,6 +2,8 @@ package domain
 
 import (
 	"encoding/json"
+	"fmt"
+	"slices"
 	"time"
 )
 
@@ -120,6 +122,11 @@ type ExerciseTrail struct {
 	ManagedBy           *Organisation `json:"managedBy,omitempty"`
 	Owner               *Organisation `json:"owner,omitempty"`
 	SeeAlso             []string      `json:"seeAlso,omitempty"`
+}
+
+type Polygon struct {
+	Type        string        `json:"type"`
+	Coordinates [][][]float64 `json:"coordinates"`
 }
 
 type MultiPolygon struct {
@@ -253,28 +260,85 @@ func (g Geometry) MarshalJSON() ([]byte, error) {
 }
 
 func (g *Geometry) UnmarshalJSON(data []byte) error {
-	g.raw = data
-	return nil
+	return g.raw.UnmarshalJSON(data)
 }
 
-func (g *Geometry) ToPoint() (*Point, error) {
-	var p Point
-	err := json.Unmarshal(g.raw, &p)
-	if err != nil {
+// Decode returns the typed point or area represented by the geometry.
+func (g Geometry) Decode() (any, error) {
+	data := g.raw
+	if len(data) == 0 {
+		var err error
+		data, err = g.MarshalJSON()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var location struct {
+		Type        string          `json:"type"`
+		Coordinates json.RawMessage `json:"coordinates"`
+	}
+	if err := json.Unmarshal(data, &location); err != nil {
 		return nil, err
 	}
-	//	p.Type = "Point"
-	return &p, nil
+
+	switch location.Type {
+	case "Point":
+		point := Point{Type: location.Type}
+		if err := json.Unmarshal(location.Coordinates, &point.Coordinates); err != nil {
+			return nil, err
+		}
+		if len(point.Coordinates) < 2 {
+			return nil, fmt.Errorf("point has fewer than two coordinates")
+		}
+		return &point, nil
+	case "Polygon":
+		polygon := Polygon{Type: location.Type}
+		if err := json.Unmarshal(location.Coordinates, &polygon.Coordinates); err != nil {
+			return nil, err
+		}
+		if !validPolygon(polygon.Coordinates) {
+			return nil, fmt.Errorf("polygon has invalid rings")
+		}
+		return &polygon, nil
+	case "MultiPolygon":
+		multiPolygon := MultiPolygon{Type: location.Type}
+		if err := json.Unmarshal(location.Coordinates, &multiPolygon.Coordinates); err != nil {
+			return nil, err
+		}
+		if len(multiPolygon.Coordinates) == 0 || !allPolygonsValid(multiPolygon.Coordinates) {
+			return nil, fmt.Errorf("multipolygon has invalid polygons")
+		}
+		return &multiPolygon, nil
+	default:
+		return nil, fmt.Errorf("unsupported geometry type %q", location.Type)
+	}
 }
 
-func (g *Geometry) ToMultiPolygon() (*MultiPolygon, error) {
-	var mp MultiPolygon
-	err := json.Unmarshal(g.raw, &mp)
-	if err != nil {
-		return nil, err
+func allPolygonsValid(polygons [][][][]float64) bool {
+	for _, polygon := range polygons {
+		if !validPolygon(polygon) {
+			return false
+		}
 	}
-	//	mp.Type = "MultiPolygon"
-	return &mp, nil
+	return true
+}
+
+func validPolygon(rings [][][]float64) bool {
+	if len(rings) == 0 {
+		return false
+	}
+	for _, ring := range rings {
+		if len(ring) < 4 || !slices.Equal(ring[0], ring[len(ring)-1]) {
+			return false
+		}
+		for _, position := range ring {
+			if len(position) < 2 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (g *Geometry) ToLineString() (*LineString, error) {

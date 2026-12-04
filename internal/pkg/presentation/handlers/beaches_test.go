@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/diwise/api-opendata/internal/pkg/application/services/beaches"
@@ -49,6 +50,43 @@ func TestGetBeaches(t *testing.T) {
 
 	const expectation string = `{"data":[{"id":"urn:ngsi-ld:Beach:se:sundsvall:anlaggning:283","location":{"type":"Point","coordinates":[17.47263962458644,62.435152221329254]},"name":"Slädaviken","waterQuality":{"temperature":21.8,"dateObserved":"2023-03-17T08:23:09Z"}}]}`
 	is.Equal(body, expectation)
+}
+
+func TestBeachListWithMixedGeometry(t *testing.T) {
+	is := is.New(t)
+	var list []beaches.Beach
+	is.NoErr(json.Unmarshal([]byte(`[
+		{"id":"point","location":{"type":"Point","coordinates":[17,62]}},
+		{"id":"polygon","location":{"type":"Polygon","coordinates":[[[16,61],[18,61],[18,63],[16,63],[16,61]]]}},
+		{"id":"invalid","location":{"type":"MultiPolygon","coordinates":[[]]}}
+	]`), &list))
+	service := &beaches.BeachServiceMock{
+		GetAllFunc: func(context.Context) []beaches.Beach { return list },
+	}
+	handler := NewRetrieveBeachesHandler(t.Context(), service)
+
+	request := httptest.NewRequest(http.MethodGet, "/beaches", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	is.Equal(response.Code, http.StatusOK)
+	is.Equal(response.Body.String(), `{"data":[{"id":"point","location":{"type":"Point","coordinates":[17,62]},"name":""},{"id":"polygon","location":{"type":"Point","coordinates":[16,61]},"name":""},{"id":"invalid","name":""}]}`)
+
+	request.Header.Set("Accept", "application/geo+json")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	is.Equal(response.Code, http.StatusOK)
+	var collection struct {
+		Features []struct {
+			Geometry   json.RawMessage
+			Properties map[string]json.RawMessage
+		}
+	}
+	is.NoErr(json.Unmarshal(response.Body.Bytes(), &collection))
+	is.Equal(len(collection.Features), 3)
+	is.Equal(string(collection.Features[0].Geometry), `{"type":"Point","coordinates":[17,62]}`)
+	is.Equal(string(collection.Features[0].Properties["location"]), `{"coordinates":[17,62],"type":"Point"}`)
+	is.Equal(string(collection.Features[1].Geometry), `{"type":"Polygon","coordinates":[[[16,61],[18,61],[18,63],[16,63],[16,61]]]}`)
+	is.Equal(string(collection.Features[2].Geometry), "null")
 }
 
 func mockBeachSvc(is *is.I) *beaches.BeachServiceMock {

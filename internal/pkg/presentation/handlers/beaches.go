@@ -100,12 +100,8 @@ func NewRetrieveBeachesHandler(ctx context.Context, beachService beaches.BeachSe
 
 		if acceptedContentType == geoJSONContentType {
 			locationMapper := func(b *beaches.Beach) any {
-				mp, err := b.Location.ToMultiPolygon()
-				if err != nil {
-					logger.Error("failed to convert beach location to multipolygon", slog.String("beachID", b.ID), slog.String("err", err.Error()))
-					return nil
-				}
-				return mp
+				geometry, _ := b.Location.Decode()
+				return geometry
 			}
 
 			fields = append([]string{"type", "name", "location"}, fields...)
@@ -130,15 +126,22 @@ func NewRetrieveBeachesHandler(ctx context.Context, beachService beaches.BeachSe
 
 		} else {
 			locationMapper := func(b *beaches.Beach) any {
-				if point, err := b.Location.ToPoint(); err == nil {
-					return point
+				geometry, err := b.Location.Decode()
+				if err != nil {
+					logger.Warn("failed to convert beach location", "beachID", b.ID, "err", err)
+					return nil
 				}
 
-				if mp, err := b.Location.ToMultiPolygon(); err == nil {
-					return domain.NewPoint(mp.Coordinates[0][0][0][1], mp.Coordinates[0][0][0][0])
+				switch location := geometry.(type) {
+				case *domain.Point:
+					return location
+				case *domain.Polygon:
+					position := location.Coordinates[0][0]
+					return domain.NewPoint(position[1], position[0])
+				case *domain.MultiPolygon:
+					position := location.Coordinates[0][0][0]
+					return domain.NewPoint(position[1], position[0])
 				}
-
-				logger.Error("failed to convert beach location", slog.String("beachID", b.ID))
 				return nil
 			}
 
@@ -176,18 +179,7 @@ func newBeachGeoJSONMapper(baseMapper BeachMapperFunc) BeachMapperFunc {
 		var props any
 		json.Unmarshal(body, &props)
 
-		var geometry any
-		mp, err := b.Location.ToMultiPolygon()
-		if err != nil {
-			point, pointErr := b.Location.ToPoint()
-			if pointErr != nil {
-				geometry = nil
-			} else {
-				geometry = point
-			}
-		} else {
-			geometry = mp
-		}
+		geometry, _ := b.Location.Decode()
 
 		feature := struct {
 			Type       string `json:"type"`

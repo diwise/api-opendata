@@ -89,28 +89,32 @@ func (svc *beachSvc) GetAll(ctx context.Context) []Beach {
 }
 
 func (svc *beachSvc) GetByID(ctx context.Context, beachID string) (*Beach, error) {
-	result := make(chan Beach)
-	err := make(chan error)
+	result := make(chan *Beach, 1)
 
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	svc.queue <- func() {
+	select {
+	case svc.queue <- func() {
 		body, ok := svc.beachByID[beachID]
 		if !ok {
-			err <- ErrNoSuchBeach
-		} else {
-			result <- body
+			result <- nil
+			return
 		}
+		result <- &body
+	}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 
 	select {
-	case r := <-result:
-		return &r, nil
-	case e := <-err:
-		return nil, e
+	case beach := <-result:
+		if beach == nil {
+			return nil, ErrNoSuchBeach
+		}
+		return beach, nil
 	case <-ctx.Done():
-		return nil, errors.New("timeout")
+		return nil, ctx.Err()
 	}
 }
 
@@ -119,28 +123,29 @@ func (svc *beachSvc) Start(ctx context.Context) {
 }
 
 func (svc *beachSvc) Refresh(ctx context.Context) (int, error) {
-	refreshDone := make(chan int)
-	refreshFailed := make(chan error)
+	type refreshResult struct {
+		count int
+		err   error
+	}
+	result := make(chan refreshResult, 1)
 
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	svc.queue <- func() {
+	select {
+	case svc.queue <- func() {
 		count, err := svc.refresh(ctx)
-		if err != nil {
-			refreshFailed <- err
-		} else {
-			refreshDone <- count
-		}
+		result <- refreshResult{count, err}
+	}:
+	case <-ctx.Done():
+		return 0, ctx.Err()
 	}
 
 	select {
-	case c := <-refreshDone:
-		return c, nil
-	case e := <-refreshFailed:
-		return 0, e
+	case r := <-result:
+		return r.count, r.err
 	case <-ctx.Done():
-		return 0, errors.New("timeout")
+		return 0, ctx.Err()
 	}
 }
 
@@ -173,7 +178,7 @@ func (svc *beachSvc) run(ctx context.Context) {
 	count, err := svc.refresh(ctx)
 
 	if err != nil {
-		logger.Error("failed to refresh beaches")
+		logger.Error("failed to refresh beaches", slog.String("err", err.Error()))
 		refreshTimer = time.NewTimer(RefreshIntervalOnFail)
 	} else {
 		logger.Info("refreshed beaches", slog.Int("count", count))
@@ -210,8 +215,14 @@ func (svc *beachSvc) refresh(ctx context.Context) (count int, err error) {
 	logger.Info("refreshing beach info")
 
 	beaches := []Beach{}
+	beachByID := make(map[string]Beach)
 
 	_, err = contextbroker.QueryEntities(ctx, svc.contextBrokerURL, svc.tenant, "Beach", nil, func(b beachDTO) {
+		pt, err := b.waterQualityPoint()
+		if err != nil {
+			logger.Warn("skipping beach with invalid location", "id", b.ID, "err", err)
+			return
+		}
 
 		beach := Beach{
 			ID:          b.ID,
@@ -233,8 +244,6 @@ func (svc *beachSvc) refresh(ctx context.Context) (count int, err error) {
 		from := time.Now().UTC().Add(-24 * 7 * time.Hour)
 		to := time.Now().UTC().Add(1 * time.Hour)
 
-		latitude, longitude := b.LatLon()
-		pt := waterquality.NewPoint(latitude, longitude)
 		wqots, err_ := svc.wqsvc.GetAllNearPointWithinTimespan(ctx, pt, svc.beachMaxWQODistance, from, to)
 		if err_ != nil {
 			logger.Error("failed to get water qualities", slog.String("name", b.Name), slog.String("id", b.ID), slog.String("error", err_.Error()))
@@ -253,7 +262,7 @@ func (svc *beachSvc) refresh(ctx context.Context) (count int, err error) {
 			beach.WaterQuality = &wq
 		}
 
-		svc.beachByID[b.ID] = beach
+		beachByID[b.ID] = beach
 
 		beaches = append(beaches, beach)
 	})
@@ -261,8 +270,12 @@ func (svc *beachSvc) refresh(ctx context.Context) (count int, err error) {
 		err = fmt.Errorf("failed to retrieve beaches from context broker: %w", err)
 		return
 	}
+	if err = ctx.Err(); err != nil {
+		return
+	}
 
 	svc.beaches = beaches
+	svc.beachByID = beachByID
 
 	return len(svc.beaches), nil
 }
@@ -281,31 +294,32 @@ func round(v float64) float64 {
 	return math.Round(v*1000000) / 1000000
 }
 
-func (b *beachDTO) LatLon() (float64, float64) {
-	// Try to unmarshal as Point first
-	if point, err := b.Location.ToPoint(); err == nil {
-		// Point coordinates: [longitude, latitude]
-		return point.Coordinates[1], point.Coordinates[0]
+func (b *beachDTO) waterQualityPoint() (waterquality.Point, error) {
+	geometry, err := b.Location.Decode()
+	if err != nil {
+		return waterquality.Point{}, err
 	}
 
-	// If not Point, try MultiPolygon
-	if mp, err := b.Location.ToMultiPolygon(); err == nil {
-		latSum := 0.0
-		lonSum := 0.0
-
-		for idx, pair := range mp.Coordinates[0][0] {
-			if idx > 0 {
-				lonSum = lonSum + pair[0]
-				latSum = latSum + pair[1]
-			}
-		}
-
-		numPairs := len(mp.Coordinates[0][0])
-		return round(latSum / (float64(numPairs - 1))), round(lonSum / (float64(numPairs - 1)))
+	var exteriorRing [][]float64
+	switch location := geometry.(type) {
+	case *domain.Point:
+		return waterquality.NewPoint(location.Coordinates[1], location.Coordinates[0]), nil
+	case *domain.Polygon:
+		exteriorRing = location.Coordinates[0]
+	case *domain.MultiPolygon:
+		exteriorRing = location.Coordinates[0][0]
+	default:
+		return waterquality.Point{}, fmt.Errorf("unsupported beach location %T", location)
 	}
 
-	// If neither, return 0,0 or handle error
-	return 0.0, 0.0
+	var latitude, longitude float64
+	// The first and last positions coincide in a closed ring.
+	for _, position := range exteriorRing[1:] {
+		longitude += position[0]
+		latitude += position[1]
+	}
+	count := float64(len(exteriorRing) - 1)
+	return waterquality.NewPoint(round(latitude/count), round(longitude/count)), nil
 }
 
 func (b *beachDTO) SeeAlso() []string {
